@@ -2,8 +2,17 @@ import torch
 from torch import nn
 from Prompt.CoOp import PromptMaker
 from utils import encode_text_with_prompt_ensemble_equall
-REAL_NAME = {'all': 'medical image', 'Brain': 'Brain', 'Liver':'Liver', 'Retina_RESC':'retinal OCT', 'Chest':'Chest X-ray film', 'Retina_OCT2017':'retinal OCT', 'Histopathology':'histopathological image'}
-
+REAL_NAME = {
+    'all': 'medical image',
+    'Brain': 'brain MRI image',
+    'Liver': 'liver ultrasound image',
+    'Retina_RESC': 'retinal OCT image',
+    'Retina_OCT2017': 'retinal OCT image',
+    'Chest': 'chest X-ray image',
+    'Histopathology': 'histopathological microscope image',
+    'Breast': 'breast ultrasound image',    
+    'Lung': 'lung CT scan image'            
+}
 class DummyOptimizer:
     def step(self):
         pass  # Do nothing

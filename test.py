@@ -19,7 +19,7 @@ warnings.filterwarnings("ignore")
 use_cuda = torch.cuda.is_available()
 device = torch.device("cuda:0" if use_cuda else "cpu")
 
-CLASS_INDEX = {'Brain': 3, 'Liver': 2, 'Retina_RESC': 1, 'Retina_OCT2017': -1, 'Chest': -2, 'Histopathology': -3}
+CLASS_INDEX = {'Brain':3, 'Liver':2, 'Retina_RESC':1, 'Retina_OCT2017':-1, 'Chest':-2, 'Histopathology':-3, 'Breast':4, 'Lung':5}
 
 def setup_seed(seed):
     torch.manual_seed(seed)
@@ -49,7 +49,7 @@ def main():
                         help="Layers to apply adapter on")
     parser.add_argument('--seed', type=int, default=111)
     parser.add_argument('--shot', type=int, default=16, help="number of samples for training")
-    parser.add_argument('--iterate', type=int, default=0)
+    parser.add_argument('--iterate', type=int, default=-1)
 
     parser.add_argument('--text_mood', type=str, default='learnable_all',
                         help=" the prompt strategy: fix, learnable_all, learnable_abnormal")
@@ -61,6 +61,7 @@ def main():
     parser.add_argument('--loss_type', type=str, default='sigmoid', help="Loss type: softmax, sigmoid")
 
     parser.add_argument('--visionA', type=str, default="MFCFC", help="Type of adapter layers")
+    parser.add_argument('--full_shot', action='store_true', help='Use all training images instead of few-shot seeds')
 
 
 
@@ -83,7 +84,7 @@ def main():
 
     # load test dataset
     kwargs = {'num_workers': 4, 'pin_memory': True} if torch.cuda.is_available() else {}
-    test_dataset = MedDataset(args.data_path, args.obj, args.img_size, args.shot, args.iterate)
+    test_dataset = MedDataset(args.data_path, args.obj, args.img_size, args.shot, args.iterate, full_shot=args.full_shot)
     test_loader = torch.utils.data.DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False, **kwargs)
 
 
@@ -96,7 +97,7 @@ def main():
 
 
    # loading the saved checkpoint
-    checkpoint = torch.load(os.path.join(args.save_path, f'{args.obj}.pth'))
+    checkpoint = torch.load(os.path.join(args.save_path, f'{args.obj}_best_aucpauc_fs.pth'))
     print(os.path.join(args.save_path, f'{args.obj}.pth'))
     model.normal_det_adapters.load_state_dict(checkpoint["normal_det_adapters"])
     model.abnormal_det_adapters.load_state_dict(checkpoint["abnormal_det_adapters"])
@@ -123,8 +124,12 @@ def main():
 
 
 
-    result, auc, pauc, sim_text = test(args, model, test_loader, text_chooser, loss_det)
+    result, auc, pauc, sim_text, _, _ = test(args, model, test_loader, text_chooser, loss_det)
 
+
+from sklearn.metrics import accuracy_score
+
+from sklearn.metrics import accuracy_score
 
 def test(args, model, test_loader, text_chooser, loss_det):
     image_list = []
@@ -144,24 +149,22 @@ def test(args, model, test_loader, text_chooser, loss_det):
         with torch.no_grad(), torch.cuda.amp.autocast():
             _, det_model, seg_model = model(image, text_features)
 
+            # -------------------- SEGMENTATION HEAD --------------------
             if CLASS_INDEX[args.obj] > 0:
-                # seg head
                 anomaly_maps = []
                 for layer in range(len(seg_model)):
-                    seg_scores_cur = seg_model[layer] # batch, 2,240,240
+                    seg_scores_cur = seg_model[layer]  # [B, 2, H, W]
                     seg_scores_cur = loss_det.sync_AS(seg_scores_cur)
-                    anomaly_map = 0.5 * (1- seg_scores_cur[:,0,:,:]) + 0.5 * seg_scores_cur[:,1,:,:] # batch, 240,240
+                    anomaly_map = 0.5 * (1 - seg_scores_cur[:, 0, :, :]) + 0.5 * seg_scores_cur[:, 1, :, :]
                     anomaly_maps.append(anomaly_map.cpu().numpy())
-
-                score_map = np.sum(np.stack(anomaly_maps), axis=0) # summing all anomaly_map of all layer [batch size, 240,240]
+                score_map = np.sum(np.stack(anomaly_maps), axis=0)
                 seg_final.extend(score_map)
-            #else:
-            # det head
+
+            # -------------------- DETECTION HEAD -----------------------
             anomaly_scores_all = 0
             for layer in range(len(det_model)):
-                det_scores_cur = det_model[layer] # [batch, 289,2]
+                det_scores_cur = det_model[layer]
                 anomaly_scores_all += loss_det.validation(det_scores_cur)
-
             det_final.extend(anomaly_scores_all.cpu().numpy())
 
             gt_mask_list.extend(mask.squeeze(1).cpu().detach().numpy())
@@ -171,29 +174,77 @@ def test(args, model, test_loader, text_chooser, loss_det):
     gt_list = np.array(gt_list)
     gt_mask_list = np.asarray(gt_mask_list)
     gt_mask_list = (gt_mask_list > 0).astype(np.int_)
-    # image_list = np.asarray(image_list)
 
+    # ================================================================
+    # SEGMENTATION + IMAGE-LEVEL METRICS
+    # ================================================================
     if CLASS_INDEX[args.obj] > 0:
+        # ---- Normalize segmentation scores ----
         seg_scores = np.array(seg_final)
-        seg_scores=  (seg_scores - seg_scores.min()) / ( 1e-4+
-                    seg_scores.max() - seg_scores.min())
-        # compute pixel level auc
+        seg_scores = (seg_scores - seg_scores.min()) / (1e-4 + seg_scores.max() - seg_scores.min())
+
+        # ---- Sanity check ----
+        print(f"[DEBUG] seg_scores range: {seg_scores.min():.4f} → {seg_scores.max():.4f}")
+
+        # ---- Dice over multiple thresholds ----
+        dice_results = {}
+        print("\nDice by threshold:")
+        for th in np.arange(0.1, 1.0, 0.1):
+            seg_pred = (seg_scores > th).astype(np.int_)
+            dice_score = 2 * np.sum(seg_pred * gt_mask_list) / (np.sum(seg_pred) + np.sum(gt_mask_list) + 1e-6)
+            dice_results[round(th, 1)] = dice_score
+            print(f"  Threshold {th:.1f}: Dice = {dice_score:.4f}")
+
+        # ---- Pixel-level AUC ----
         seg_roc_auc = roc_auc_score(gt_mask_list.flatten(), seg_scores.flatten())
-        print(f'{args.obj} pAUC : {round(seg_roc_auc, 4)}')
+        print(f'\n{args.obj} pAUC : {round(seg_roc_auc, 4)}')
 
-        # Reshape segment scores for image-level evaluation
+        # ---- Image-level AUC & Accuracy ----
         segment_scores_flatten = seg_scores.reshape(seg_scores.shape[0], -1)
-        # Compute image-level ROC AUC
-        roc_auc_im = roc_auc_score(gt_list, np.max(segment_scores_flatten, axis=1))
-        print(f'{args.obj} AUC : {round(roc_auc_im, 4)}')
-        return seg_roc_auc + roc_auc_im, roc_auc_im, seg_roc_auc, sim_text
+        img_scores = np.max(segment_scores_flatten, axis=1)
 
+        # Normalize image-level scores
+        img_scores = (img_scores - img_scores.min()) / (1e-4 + img_scores.max() - img_scores.min())
+        print(f"[DEBUG] img_scores range: {img_scores.min():.4f} → {img_scores.max():.4f}")
+
+        roc_auc_im = roc_auc_score(gt_list, img_scores)
+
+        print("\nAccuracy by threshold:")
+        acc_results = {}
+        for th in np.arange(0.1, 1.0, 0.1):
+            pred_labels = (img_scores > th).astype(np.int_)
+            acc = accuracy_score(gt_list, pred_labels)
+            acc_results[round(th, 1)] = acc
+            print(f"  Threshold {th:.1f}: Accuracy = {acc:.4f}")
+
+        print(f'\n{args.obj} AUC : {round(roc_auc_im, 4)}')
+
+        return seg_roc_auc + roc_auc_im, roc_auc_im, seg_roc_auc, sim_text, dice_results, acc_results
+
+    # ================================================================
+    # DETECTION ONLY
+    # ================================================================
     else:
         det_image_scores_zero = np.array(det_final)
-        det_image_scores_zero = (det_image_scores_zero - det_image_scores_zero.min()) / ( 1e-4 + det_image_scores_zero.max() - det_image_scores_zero.min())
+        det_image_scores_zero = (det_image_scores_zero - det_image_scores_zero.min()) / (
+            1e-4 + det_image_scores_zero.max() - det_image_scores_zero.min()
+        )
+
+        print(f"[DEBUG] det_image_scores_zero range: {det_image_scores_zero.min():.4f} → {det_image_scores_zero.max():.4f}")
+
         img_roc_auc_det = roc_auc_score(gt_list, det_image_scores_zero)
-        print(f'{args.obj} AUC : {round(img_roc_auc_det, 4)} from det')
-        return img_roc_auc_det, img_roc_auc_det , img_roc_auc_det, sim_text
+
+        print("\nAccuracy by threshold:")
+        acc_results = {}
+        for th in np.arange(0.1, 1.0, 0.1):
+            pred_labels = (det_image_scores_zero > th).astype(np.int_)
+            acc = accuracy_score(gt_list, pred_labels)
+            acc_results[round(th, 1)] = acc
+            print(f"  Threshold {th:.1f}: Accuracy = {acc:.4f}")
+
+        print(f'\n{args.obj} AUC : {round(img_roc_auc_det, 4)} from det')
+
+        return img_roc_auc_det, img_roc_auc_det, img_roc_auc_det, sim_text, None, acc_results
 
 if __name__ == '__main__':
     main()

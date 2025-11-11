@@ -28,7 +28,7 @@ KEY_FILE = "key.json" # wandb key for login
 """
 Positive values: Both Segmentation and Detection tasks, Negative values: Only Detection task
 """
-CLASS_INDEX = {'Brain':3, 'Liver':2, 'Retina_RESC':1, 'Retina_OCT2017':-1, 'Chest':-2, 'Histopathology':-3}
+CLASS_INDEX = {'Brain':3, 'Liver':2, 'Retina_RESC':1, 'Retina_OCT2017':-1, 'Chest':-2, 'Histopathology':-3, 'Breast':4, 'Lung':5}
 
 
 def setup_seed(seed):
@@ -50,7 +50,7 @@ def main():
 
     parser.add_argument('--obj', type=str, default='Liver', help='target dataset, it should be in CLASS_INDEX')
     parser.add_argument('--data_path', type=str, default='./data/')
-    parser.add_argument('--batch_size', type=int, default=16)
+    parser.add_argument('--batch_size', type=int, default=8)
     parser.add_argument('--save_model',  action="store_true")
     parser.add_argument('--save_path', type=str, default='./ckpt/')
     parser.add_argument('--img_size', type=int, default=240)
@@ -59,7 +59,9 @@ def main():
     parser.add_argument("--features_list", type=int, nargs="+", default=[6, 12, 18, 24], help="Layers to apply adapter on")
     parser.add_argument('--seed', type=int, default=111)
     parser.add_argument('--shot', type=int, default=16, help="number of samples for training")
-    parser.add_argument('--iterate', type=int, default=0)
+    parser.add_argument('--iterate', type=int, default=-1)
+    parser.add_argument('--full_shot', action='store_true', help='Use all training images instead of few-shot seeds')
+
 
 
     parser.add_argument('--text_mood', type=str, default='learnable_all', help=" the prompt strategy: fix, learnable_all, learnable_abnormal")
@@ -116,7 +118,8 @@ def main():
 
     # load test dataset
     kwargs = {'num_workers': 4, 'pin_memory': True} if torch.cuda.is_available() else {}
-    test_dataset = MedDataset(args.data_path, args.obj, args.img_size, args.shot, args.iterate)
+    test_dataset = MedDataset(args.data_path, args.obj, args.img_size, args.shot, args.iterate, full_shot=args.full_shot)
+
     test_loader = torch.utils.data.DataLoader(test_dataset, batch_size=args.batch_size*2, shuffle=False, **kwargs)
 
     # few-shot image augmentation
@@ -201,36 +204,90 @@ def main():
 
         print("Loss: ",np.mean(loss_list))
         if epoch > -1:
-            result, auc, pauc, sim_text = test(args, model, test_loader, text_chooser, loss_det)
-            # Log test results
+            result, auc, pauc, sim_text, dice, acc = test(args, model, test_loader, text_chooser, loss_det)
+
             wandb.log({
                 'epoch': epoch,
-                "sim_texts": sim_text.item(),
-                "AUC+pAUC": result,
-                "AUC": auc,
-                "pAUC": pauc,
-                'loss': np.mean(loss_list)
+                'loss': np.mean(loss_list),
+                'AUC': auc,
+                'pAUC': pauc,
+                'AUC+pAUC': result,
+                'Dice': dice if dice is not None else 0,
+                'Accuracy': acc,
+                'sim_texts': sim_text.item()
             })
 
+            # Đường dẫn file log riêng cho từng dataset
+            log_file = os.path.join(args.save_path, f"results_best_{args.obj}.txt")
+
+            # ----- Kiểm tra và lưu best theo AUC+pAUC -----
             if result > best_result:
                 best_result = result
-                print("Best result\n")
+                print("\n🌟 New best AUC+pAUC result!\n")
+
                 wandb.log({
-                    'epoch': epoch,
-                    "AUC+pAUCbest": result,
-                    "AUCbest": auc,
-                    "pAUCbest": pauc,
+                    'epoch_best_aucpauc': epoch,
+                    'AUC+pAUC_best': result,
+                    'AUC_best': auc,
+                    'pAUC_best': pauc,
+                    'Dice': dice if dice is not None else 0,
+                    'Accuracy': acc
                 })
+
                 if args.save_model:
-                    ckp_path = os.path.join(args.save_path, f'{args.obj}.pth')
+                    ckp_path = os.path.join(args.save_path, f'{args.obj}_best_aucpauc_fs.pth')
                     save_dict = {
-                                'normal_det_adapters': model.normal_det_adapters.state_dict(),
-                                'abnormal_det_adapters': model.abnormal_det_adapters.state_dict(),
+                        'normal_det_adapters': model.normal_det_adapters.state_dict(),
+                        'abnormal_det_adapters': model.abnormal_det_adapters.state_dict(),
                     }
-                    # Update save_dict with text-related components
                     save_dict = text_chooser.save_prompt(save_dict)
-                    # Save the checkpoint
                     torch.save(save_dict, ckp_path)
+
+                # Ghi kết quả vào file .txt
+                from datetime import datetime
+                dice_val = dice if dice is not None else 0.0
+                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                # with open(log_file, "a") as f:
+                #     f.write(f"[{timestamp}] [AUC+pAUC BEST] Epoch {epoch} | Obj: {args.obj} | "
+                #             f"AUC={auc:.4f}, pAUC={pauc:.4f}, Dice={dice_val:.4f}, Acc={acc:.4f}\n")
+
+            # ----- Kiểm tra và lưu best theo Dice -----
+            # if dice is not None:
+            #     if 'best_dice' not in locals():
+            #         best_dice = 0.0
+
+            #     if dice > best_dice:
+            #         best_dice = dice
+            #         print("\n💎 New best Dice result!\n")
+
+            #         wandb.log({
+            #             'epoch_best_dice': epoch,
+            #             'Dice_best': dice,
+            #             'AUC_at_best_dice': auc,
+            #             'pAUC_at_best_dice': pauc,
+            #             'Accuracy_at_best_dice': acc
+            #         })
+
+            #         if args.save_model:
+            #             ckp_path_dice = os.path.join(args.save_path, f'{args.obj}_best_dice.pth')
+            #             save_dict = {
+            #                 'normal_det_adapters': model.normal_det_adapters.state_dict(),
+            #                 'abnormal_det_adapters': model.abnormal_det_adapters.state_dict(),
+            #             }
+            #             save_dict = text_chooser.save_prompt(save_dict)
+            #             torch.save(save_dict, ckp_path_dice)
+
+            #         # Ghi kết quả vào file .txt
+            #         from datetime import datetime
+            #         dice_val = dice if dice is not None else 0.0
+            #         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    # with open(log_file, "a") as f:
+                    #     f.write(f"[{timestamp}] [DICE BEST] Epoch {epoch} | Obj: {args.obj} | "
+                    #             f"Dice={dice_val:.4f}, AUC={auc:.4f}, pAUC={pauc:.4f}, Acc={acc:.4f}\n")
+
+
+
+from sklearn.metrics import accuracy_score
 
 def test(args, model, test_loader, text_chooser, loss_det):
     image_list = []
@@ -250,24 +307,22 @@ def test(args, model, test_loader, text_chooser, loss_det):
         with torch.no_grad(), torch.cuda.amp.autocast():
             _, det_model, seg_model = model(image, text_features)
 
+            # -------------------- SEGMENTATION HEAD --------------------
             if CLASS_INDEX[args.obj] > 0:
-                # seg head
                 anomaly_maps = []
                 for layer in range(len(seg_model)):
-                    seg_scores_cur = seg_model[layer] # batch, 2,240,240
+                    seg_scores_cur = seg_model[layer]  # [B, 2, H, W]
                     seg_scores_cur = loss_det.sync_AS(seg_scores_cur)
-                    anomaly_map = 0.5 * (1- seg_scores_cur[:,0,:,:]) + 0.5 * seg_scores_cur[:,1,:,:] # batch, 240,240
+                    anomaly_map = 0.5 * (1 - seg_scores_cur[:, 0, :, :]) + 0.5 * seg_scores_cur[:, 1, :, :]
                     anomaly_maps.append(anomaly_map.cpu().numpy())
-
-                score_map = np.sum(np.stack(anomaly_maps), axis=0) # summing all anomaly_map of all layer [batch size, 240,240]
+                score_map = np.sum(np.stack(anomaly_maps), axis=0)
                 seg_final.extend(score_map)
-            #else:
-            # det head
+
+            # -------------------- DETECTION HEAD -----------------------
             anomaly_scores_all = 0
             for layer in range(len(det_model)):
-                det_scores_cur = det_model[layer] # [batch, 289,2]
+                det_scores_cur = det_model[layer]
                 anomaly_scores_all += loss_det.validation(det_scores_cur)
-
             det_final.extend(anomaly_scores_all.cpu().numpy())
 
             gt_mask_list.extend(mask.squeeze(1).cpu().detach().numpy())
@@ -277,29 +332,53 @@ def test(args, model, test_loader, text_chooser, loss_det):
     gt_list = np.array(gt_list)
     gt_mask_list = np.asarray(gt_mask_list)
     gt_mask_list = (gt_mask_list > 0).astype(np.int_)
-    # image_list = np.asarray(image_list)
 
+    # ================================================================
+    # SEGMENTATION + IMAGE-LEVEL METRICS
+    # ================================================================
     if CLASS_INDEX[args.obj] > 0:
+        # ---- Normalize segmentation scores ----
         seg_scores = np.array(seg_final)
-        seg_scores=  (seg_scores - seg_scores.min()) / ( 1e-4+
-                    seg_scores.max() - seg_scores.min())
-        # compute pixel level auc
+        seg_scores = (seg_scores - seg_scores.min()) / (1e-4 + seg_scores.max() - seg_scores.min())
+
+        # ---- Sanity check ----
+        print(f"[DEBUG] seg_scores range: {seg_scores.min():.4f} → {seg_scores.max():.4f}")
+
+        # ---- Dice over multiple thresholds ----
+        dice_results = {}
+        print("\nDice by threshold:")
+        for th in np.arange(0.1, 1.0, 0.1):
+            seg_pred = (seg_scores > th).astype(np.int_)
+            dice_score = 2 * np.sum(seg_pred * gt_mask_list) / (np.sum(seg_pred) + np.sum(gt_mask_list) + 1e-6)
+            dice_results[round(th, 1)] = dice_score
+            print(f"  Threshold {th:.1f}: Dice = {dice_score:.4f}")
+
+        # ---- Pixel-level AUC ----
         seg_roc_auc = roc_auc_score(gt_mask_list.flatten(), seg_scores.flatten())
-        print(f'{args.obj} pAUC : {round(seg_roc_auc, 4)}')
+        print(f'\n{args.obj} pAUC : {round(seg_roc_auc, 4)}')
 
-        # Reshape segment scores for image-level evaluation
+        # ---- Image-level AUC & Accuracy ----
         segment_scores_flatten = seg_scores.reshape(seg_scores.shape[0], -1)
-        # Compute image-level ROC AUC
-        roc_auc_im = roc_auc_score(gt_list, np.max(segment_scores_flatten, axis=1))
-        print(f'{args.obj} AUC : {round(roc_auc_im, 4)}')
-        return seg_roc_auc + roc_auc_im, roc_auc_im, seg_roc_auc, sim_text
+        img_scores = np.max(segment_scores_flatten, axis=1)
 
-    else:
-        det_image_scores_zero = np.array(det_final)
-        det_image_scores_zero = (det_image_scores_zero - det_image_scores_zero.min()) / ( 1e-4 + det_image_scores_zero.max() - det_image_scores_zero.min())
-        img_roc_auc_det = roc_auc_score(gt_list, det_image_scores_zero)
-        print(f'{args.obj} AUC : {round(img_roc_auc_det, 4)} from det')
-        return img_roc_auc_det, img_roc_auc_det , img_roc_auc_det, sim_text
+        # Normalize image-level scores
+        img_scores = (img_scores - img_scores.min()) / (1e-4 + img_scores.max() - img_scores.min())
+        print(f"[DEBUG] img_scores range: {img_scores.min():.4f} → {img_scores.max():.4f}")
+
+        roc_auc_im = roc_auc_score(gt_list, img_scores)
+
+        print("\nAccuracy by threshold:")
+        acc_results = {}
+        for th in np.arange(0.1, 1.0, 0.1):
+            pred_labels = (img_scores > th).astype(np.int_)
+            acc = accuracy_score(gt_list, pred_labels)
+            acc_results[round(th, 1)] = acc
+            print(f"  Threshold {th:.1f}: Accuracy = {acc:.4f}")
+
+        print(f'\n{args.obj} AUC : {round(roc_auc_im, 4)}')
+
+        return seg_roc_auc + roc_auc_im, roc_auc_im, seg_roc_auc, sim_text, dice_results, acc_results
+
 
 if __name__ == '__main__':
     main()
